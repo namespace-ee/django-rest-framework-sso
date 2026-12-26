@@ -1,5 +1,5 @@
 __title__ = "djangorestframework-sso"
-__version__ = "0.8.1"
+__version__ = "1.0.0"
 __author__ = "Lenno Nagel"
 __license__ = "MIT"
 __copyright__ = "Copyright 2016 Namespace OÜ"
