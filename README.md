@@ -207,7 +207,7 @@ class UserViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         if not request.user.is_authenticated or not request.auth:
-            return self.none()
+            return User.objects.none()
         return User.objects.filter(
             service=request.auth.payload.get(claims.ISSUER),
             external_id=request.auth.payload.get(claims.USER_ID),
@@ -269,6 +269,7 @@ REST_FRAMEWORK_SSO = {
     'VERIFY_ISSUER': True,
     'VERIFY_AUDIENCE': True,
     'VERIFY_SESSION_TOKEN': True,
+    'VERIFY_TOKEN_ISSUED_AT': True,
     'EXPIRATION_LEEWAY': 0,
     'SESSION_EXPIRATION': None,
     'AUTHORIZATION_EXPIRATION': datetime.timedelta(seconds=300),
@@ -285,6 +286,10 @@ REST_FRAMEWORK_SSO = {
 }
 ```
 
+`VERIFY_TOKEN_ISSUED_AT` rejects session and authorization tokens issued before the session's `last_issued_at`, which
+is updated each time `ObtainSessionTokenView` issues a token for that session. Logging in again with the same client ID
+and user agent therefore supersedes the earlier tokens. It only applies when `VERIFY_SESSION_TOKEN` is enabled.
+
 `SESSION_TOKEN_QUERYSET` sets the queryset class behind `SessionToken.objects`. Subclass
 `rest_framework_sso.querysets.SessionTokenQuerySet`, which the package relies on, and keep the module free of model
 imports at module level, since it is imported while the models load. The class is read once at startup, so
@@ -298,6 +303,68 @@ class MySessionTokenQuerySet(SessionTokenQuerySet):
     def for_user(self, user):
         return self.filter(user=user)
 ```
+
+## Upgrading from 0.8 to 1.0
+
+There are no new database migrations. Review the following breaking changes before upgrading.
+
+### `request.auth`
+
+- `JWTCredentials` is no longer a mapping. Read claims through `payload`:
+
+  ```python
+  request.auth.get(claims.USER_ID)          # 0.8
+  request.auth.payload.get(claims.USER_ID)  # 1.0
+  ```
+
+- `session_token` only exists on `VerifiedSessionCredentials` and its subclasses, instead of being `None` on
+  unverified credentials. Check with `isinstance(request.auth, VerifiedSessionCredentials)` first.
+- Credentials classes only accept keyword arguments, and raise `TypeError` for fields of the wrong type.
+
+### Custom hooks
+
+- All hooks are called with keyword arguments, so parameter names must match:
+
+  | Setting | Called with |
+  |---------|-------------|
+  | `CREATE_SESSION_PAYLOAD` | `session_token`, `user` |
+  | `CREATE_AUTHORIZATION_PAYLOAD` | `session_token`, `user`, and the validated serializer fields |
+  | `ENCODE_JWT_TOKEN` | `payload` |
+  | `DECODE_JWT_TOKEN` | `token` |
+  | `VALIDATE_PAYLOAD` (new) | `credentials` |
+  | `AUTHENTICATE_PAYLOAD` | `credentials`, `request` |
+
+- The default implementations in `rest_framework_sso.utils` are keyword-only as well.
+- `AUTHENTICATE_PAYLOAD` receives `credentials` instead of `payload`, and must return `(user, credentials)`.
+  Returning only the user is no longer supported.
+- `DECODE_JWT_TOKEN` must return `JWTCredentials`. Returning a plain payload dict is no longer supported.
+- The `token`, `sid` and `uid` claim checks moved from `decode_jwt_token` to the new `VALIDATE_PAYLOAD` hook. They now
+  also run when `DECODE_JWT_TOKEN` is customised; replace `VALIDATE_PAYLOAD` if your tokens lack these claims.
+- `encode_jwt_token` no longer modifies the payload dict passed to it.
+- The module-level hook aliases in `authentication`, `serializers` and `views` (e.g. `views.encode_jwt_token`) are
+  removed. Use `rest_framework_sso.settings.api_settings` instead.
+
+### Obtaining authorization tokens
+
+`ObtainAuthorizationTokenView` only accepts requests authenticated with `SessionTokenCredentials` and responds with
+HTTP 403 otherwise. Requests using an authorization token, Django session authentication, or `VERIFY_SESSION_TOKEN`
+disabled can no longer obtain authorization tokens. A custom `AUTHENTICATE_PAYLOAD` must return
+`SessionTokenCredentials` for session tokens to keep this view working.
+
+### Client IP addresses
+
+`SessionToken.ip_address` is recorded from `REMOTE_ADDR` only; `X-Forwarded-For` is ignored because clients can forge
+it. Behind a reverse proxy, have your server or a middleware set `REMOTE_ADDR` from a trusted source, otherwise the
+address of the proxy is recorded.
+
+### Keys and configuration errors
+
+- Loaded keys are cached by file name for the lifetime of the process. Rotate keys by adding a new file name, or restart
+  the process after replacing a file.
+- A configured key file without a usable key raises `rest_framework_sso.exceptions.KeyLoadError` (HTTP 500) instead of
+  responding with HTTP 401.
+- `encode_jwt_token` raises `ImproperlyConfigured` for missing settings and `ValueError` for an unknown token type,
+  instead of `RuntimeError`.
 
 ## Generating RSA keys
 
